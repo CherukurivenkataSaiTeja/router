@@ -1,0 +1,299 @@
+module router_top (
+    input clock,
+    input resetn,
+    input pkt_valid,
+    input [7:0] data_in,
+    input read_enb_0,
+    input read_enb_1,
+    input read_enb_2,
+    output [7:0] data_out_0,
+    output [7:0] data_out_1,
+    output [7:0] data_out_2,
+    output vld_out_0,
+    output vld_out_1,
+    output vld_out_2,
+    output err,
+    output busy
+);
+
+    // Internal wires
+    wire [2:0] write_enb;
+    wire fifo_full, fifo_empty_0, fifo_empty_1, fifo_empty_2;
+    wire soft_reset_0, soft_reset_1, soft_reset_2;
+    wire detect_add, ld_state, laf_state, full_state, rst_int_reg;
+    wire parity_done, low_pkt_valid;
+    wire [7:0] dout, data_out;
+
+    // FSM module
+    FSM fsm_inst (
+        .clock(clock),
+        .resetn(resetn),
+        .pkt_valid(pkt_valid),
+        .fifo_full(fifo_full),
+        .fifo_empty_0(fifo_empty_0),
+        .fifo_empty_1(fifo_empty_1),
+        .fifo_empty_2(fifo_empty_2),
+        .soft_reset_0(soft_reset_0),
+        .soft_reset_1(soft_reset_1),
+        .soft_reset_2(soft_reset_2),
+        .parity_done(parity_done),
+        .low_pkt_valid(low_pkt_valid),
+        .detect_add(detect_add),
+        .ld_state(ld_state),
+        .laf_state(laf_state),
+        .full_state(full_state),
+        .rst_int_reg(rst_int_reg),
+        .busy(busy)
+    );
+
+    // Synchronizer
+    synchronizer sync_inst (
+        .clock(clock),
+        .resetn(resetn),
+        .detect_add(detect_add),
+        .data_in(data_in[1:0]),
+        .write_enb_reg(write_enb),
+        .vld_out_0(vld_out_0),
+        .vld_out_1(vld_out_1),
+        .vld_out_2(vld_out_2),
+        .read_enb_0(read_enb_0),
+        .read_enb_1(read_enb_1),
+        .read_enb_2(read_enb_2),
+        .empty_0(fifo_empty_0),
+        .empty_1(fifo_empty_1),
+        .empty_2(fifo_empty_2),
+        .full_0(full_0),
+        .full_1(full_1),
+        .full_2(full_2),
+        .soft_reset_0(soft_reset_0),
+        .soft_reset_1(soft_reset_1),
+        .soft_reset_2(soft_reset_2)
+    );
+
+    // Register
+    router_reg reg_inst (
+        .clock(clock),
+        .resetn(resetn),
+        .pkt_valid(pkt_valid),
+        .data_in(data_in),
+        .fifo_full(fifo_full),
+        .detect_add(detect_add),
+        .ld_state(ld_state),
+        .laf_state(laf_state),
+        .full_state(full_state),
+        .rst_int_reg(rst_int_reg),
+        .err(err),
+        .parity_done(parity_done),
+        .low_pkt_valid(low_pkt_valid),
+        .dout(dout)
+    );
+
+    // FIFO_0
+    router_fifo fifo0 (
+        .clock(clock),
+        .resetn(resetn),
+        .write_enb(write_enb[0]),
+        .read_enb(read_enb_0),
+        .soft_reset(soft_reset_0),
+        .data_in(dout),
+        .empty(fifo_empty_0),
+        .full(full_0),
+        .data_out(data_out_0)
+    );
+
+    // FIFO_1
+    router_fifo fifo1 (
+        .clock(clock),
+        .resetn(resetn),
+        .write_enb(write_enb[1]),
+        .read_enb(read_enb_1),
+        .soft_reset(soft_reset_1),
+        .data_in(dout),
+        .empty(fifo_empty_1),
+        .full(full_1),
+        .data_out(data_out_1)
+    );
+
+    // FIFO_2
+    router_fifo fifo2 (
+        .clock(clock),
+        .resetn(resetn),
+        .write_enb(write_enb[2]),
+        .read_enb(read_enb_2),
+        .soft_reset(soft_reset_2),
+        .data_in(dout),
+        .empty(fifo_empty_2),
+        .full(full_2),
+        .data_out(data_out_2)
+    );
+
+endmodule
+
+
+module FSM (
+    input clock, resetn, pkt_valid,
+    input fifo_full, fifo_empty_0, fifo_empty_1, fifo_empty_2,
+    input soft_reset_0, soft_reset_1, soft_reset_2,
+    input parity_done, low_pkt_valid,
+    output reg detect_add, ld_state, laf_state, full_state, rst_int_reg,
+    output reg busy
+);
+
+    reg [2:0] present_state, next_state;
+
+    parameter DECODE_ADDRESS = 3'b000,
+              LOAD_FIRST_DATA = 3'b001,
+              LOAD_DATA = 3'b010,
+              FIFO_FULL_STATE = 3'b011,
+              LOAD_AFTER_FULL = 3'b100,
+              LOAD_PARITY = 3'b101,
+              CHECK_PARITY_ERROR = 3'b110,
+              WAIT_TILL_EMPTY = 3'b111;
+
+    always @(posedge clock or negedge resetn) begin
+        if (!resetn)
+            present_state <= DECODE_ADDRESS;
+        else if (soft_reset_0 || soft_reset_1 || soft_reset_2)
+            present_state <= DECODE_ADDRESS;
+        else
+            present_state <= next_state;
+    end
+
+    always @(*) begin
+        detect_add = 0; ld_state = 0; laf_state = 0; full_state = 0; rst_int_reg = 0; busy = 0;
+        next_state = present_state;
+
+        case (present_state)
+            DECODE_ADDRESS: begin
+                detect_add = 1;
+                if (pkt_valid) next_state = LOAD_FIRST_DATA;
+            end
+            LOAD_FIRST_DATA: begin
+                ld_state = 1; busy = 1;
+                if (fifo_full) next_state = FIFO_FULL_STATE;
+                else next_state = LOAD_DATA;
+            end
+            LOAD_DATA: begin
+                ld_state = 1; busy = 1;
+                if (fifo_full) next_state = FIFO_FULL_STATE;
+                else if (!pkt_valid) next_state = LOAD_PARITY;
+            end
+            FIFO_FULL_STATE: begin
+                full_state = 1; busy = 1;
+                if (!fifo_full) next_state = LOAD_AFTER_FULL;
+            end
+            LOAD_AFTER_FULL: begin
+                laf_state = 1; busy = 1;
+                next_state = LOAD_PARITY;
+            end
+            LOAD_PARITY: begin
+                ld_state = 1; busy = 1;
+                next_state = CHECK_PARITY_ERROR;
+            end
+            CHECK_PARITY_ERROR: begin
+                rst_int_reg = 1;
+                next_state = DECODE_ADDRESS;
+            end
+        endcase
+    end
+endmodule
+
+module router_fifo (
+    input clock, resetn, write_enb, read_enb, soft_reset,
+    input [7:0] data_in,
+    output reg empty, full,
+    output reg [7:0] data_out
+);
+    reg [7:0] mem [15:0];
+    reg [4:0] wr_ptr, rd_ptr, count;
+
+    always @(posedge clock or negedge resetn) begin
+        if (!resetn || soft_reset) begin
+            wr_ptr <= 0; rd_ptr <= 0; count <= 0;
+            empty <= 1; full <= 0;
+        end else begin
+            if (write_enb && !full) begin
+                mem[wr_ptr] <= data_in;
+                wr_ptr <= wr_ptr + 1;
+                count <= count + 1;
+            end
+            if (read_enb && !empty) begin
+                data_out <= mem[rd_ptr];
+                rd_ptr <= rd_ptr + 1;
+                count <= count - 1;
+            end
+            empty <= (count == 0);
+            full  <= (count == 16);
+        end
+    end
+endmodule
+
+module router_reg (
+    input clock, resetn, pkt_valid,
+    input [7:0] data_in,
+    input fifo_full, detect_add, ld_state, laf_state, full_state, rst_int_reg,
+    output reg err, parity_done, low_pkt_valid,
+    output reg [7:0] dout
+);
+    reg [7:0] header, internal_parity, packet_parity;
+
+    always @(posedge clock or negedge resetn) begin
+        if (!resetn) begin
+            header <= 0; internal_parity <= 0; packet_parity <= 0;
+            parity_done <= 0; err <= 0; dout <= 0;
+        end
+        else begin
+            if (detect_add)
+                header <= data_in;
+            else if (ld_state)
+                dout <= data_in;
+            if (pkt_valid)
+                internal_parity <= internal_parity ^ data_in;
+            if (!pkt_valid && ld_state)
+                packet_parity <= data_in;
+            if (ld_state && !pkt_valid)
+                parity_done <= 1;
+            if (parity_done)
+                err <= (internal_parity != packet_parity);
+        end
+    end
+endmodule
+
+
+module synchronizer (
+    input clock, resetn,
+    input detect_add,
+    input [1:0] data_in,
+    input read_enb_0, read_enb_1, read_enb_2,
+    input empty_0, empty_1, empty_2,
+    input full_0, full_1, full_2,
+    output reg [2:0] write_enb_reg,
+    output reg vld_out_0, vld_out_1, vld_out_2,
+    output reg soft_reset_0, soft_reset_1, soft_reset_2
+);
+
+    always @(posedge clock or negedge resetn) begin
+        if (!resetn) begin
+            write_enb_reg <= 3'b000;
+            vld_out_0 <= 0; vld_out_1 <= 0; vld_out_2 <= 0;
+            soft_reset_0 <= 0; soft_reset_1 <= 0; soft_reset_2 <= 0;
+        end
+        else if (detect_add) begin
+            case (data_in)
+                2'b00: write_enb_reg <= 3'b001;
+                2'b01: write_enb_reg <= 3'b010;
+                2'b10: write_enb_reg <= 3'b100;
+                default: write_enb_reg <= 3'b000;
+            endcase
+        end
+        else begin
+            write_enb_reg <= 3'b000;
+        end
+
+        vld_out_0 <= !empty_0;
+        vld_out_1 <= !empty_1;
+        vld_out_2 <= !empty_2;
+    end
+endmodule
+
+
